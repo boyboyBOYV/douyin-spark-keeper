@@ -1,13 +1,14 @@
 {
   "name": "douyin-spark-keeper",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "description": "抖音自动续火花工具 - 图形化界面 + 定时任务",
   "main": "app.js",
   "bin": "app.js",
   "scripts": {
     "start": "node app.js",
     "silent": "node app.js --silent",
-    "build": "pkg . --targets node18-win-x64 --output dist/douyin-spark-keeper.exe"
+    "build": "pkg . --targets node18-win-x64 --output dist/douyin-spark-keeper.exe",
+    "build:icon": "node tools/build-icon.js assets/icon.ico && node tools/apply-icon.js dist/douyin-spark-keeper.exe assets/icon.ico"
   },
   "pkg": {
     "assets": [
@@ -29,7 +30,9 @@
     "playwright": "1.48.0"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "@yao-pkg/pkg": "^6.23.0",
-    "pkg": "^5.8.1"
+    "pkg": "^5.8.1",
+    "resedit": "^3.1.1"
   }
 }
