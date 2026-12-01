@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="flame" x1="128" y1="14" x2="128" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFC03A"/>
+      <stop offset="0.45" stop-color="#FF8A1F"/>
+      <stop offset="1" stop-color="#FF3B2E"/>
+    </linearGradient>
+    <linearGradient id="core" x1="128" y1="72" x2="128" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE873"/>
+      <stop offset="1" stop-color="#FFB324"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#flame)" d="M128 244
+    C 66 244 26 200 26 150
+    C 26 120 42 98 56 78
+    C 66 64 74 50 74 34
+    C 92 46 112 66 118 90
+    C 121 78 124 64 130 50
+    C 148 66 168 92 176 116
+    C 190 100 200 88 206 74
+    C 216 96 226 122 226 150
+    C 226 200 190 244 128 244 Z"/>
+  <path fill="url(#core)" d="M128 210
+    C 96 210 74 188 74 162
+    C 74 142 88 128 96 110
+    C 102 96 106 84 108 72
+    C 118 84 126 100 130 116
+    C 136 100 142 86 148 74
+    C 160 92 178 112 182 138
+    C 186 168 164 210 128 210 Z"/>
+  <path fill="#FFFFFF" opacity="0.92" d="M128 196
+    C 118 196 110 188 110 178
+    C 110 166 122 152 128 142
+    C 134 152 146 166 146 178
+    C 146 188 138 196 128 196 Z"/>
+</svg>
