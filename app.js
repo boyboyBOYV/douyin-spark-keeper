@@ -1,30 +1,49 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { exec } = require('child_process');
 const SparkCore = require('./spark-core');
 const schedule = require('./schedule');
+
 const PORT = 37890;
+const HOST = '127.0.0.1';
 const IS_PKG = !!process.pkg;
 const ROOT = __dirname;
 const DATA_DIR = IS_PKG ? path.dirname(process.execPath) : ROOT;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const TODAY_SENT_FILE = path.join(DATA_DIR, 'today_sent.json');
-function todayStr() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
-function readTodaySent() { try { const d = JSON.parse(fs.readFileSync(TODAY_SENT_FILE,'utf-8')); return d.date === todayStr() ? (d.friends||[]) : []; } catch(e) { return []; } }
-function writeTodaySent(keys) { fs.writeFileSync(TODAY_SENT_FILE, JSON.stringify({date:todayStr(),friends:keys},null,2),'utf-8'); }
-const state = { running:false, busy:false, results:null, logs:[], currentSpark:null, stopRequested:false };
-function addLog(type,msg) { state.logs.push({time:Date.now(),type,msg}); if(state.logs.length>500) state.logs.shift(); console.log(`[${type}] ${msg}`); }
-function readConfig() { try { return JSON.parse(fs.readFileSync(CONFIG_FILE,'utf-8')); } catch(e) { return {message:'🔥',selectedFriends:[],blacklist:[]}; } }
-function writeConfig(c) { fs.writeFileSync(CONFIG_FILE, JSON.stringify(c,null,2),'utf-8'); }
-// 好友换头像会让头像哈希(key)变化。保存的 key 匹配不上时，
-// 用同时保存的昵称找回当前 key；否则该好友会被静默跳过（既不发也不报错）。
+const LOG_DIR = path.join(DATA_DIR, 'logs');
+const SESSION_TOKEN = crypto.randomBytes(16).toString('hex');
+const MAX_BODY_BYTES = 1024 * 1024;
+const ALLOWED_HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
+
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function readTodaySent() {
+  try {
+    const d = JSON.parse(fs.readFileSync(TODAY_SENT_FILE, 'utf-8'));
+    return d.date === todayStr() ? (d.friends || []) : [];
+  } catch (e) { return []; }
+}
+function writeTodaySent(keys) {
+  fs.writeFileSync(TODAY_SENT_FILE, JSON.stringify({ date: todayStr(), friends: keys }, null, 2), 'utf-8');
+}
+function readConfig() {
+  try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')); }
+  catch (e) { return { message: '🔥', selectedFriends: [], blacklist: [] }; }
+}
+function writeConfig(c) {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(c, null, 2), 'utf-8');
+}
 function resolveSelected(config) {
   const keys = config.selectedFriends || [];
   const names = config.selectedNames || [];
   let all = [];
-  try { all = JSON.parse(fs.readFileSync(path.join(DATA_DIR,'friends.json'),'utf-8')); } catch (e) { return keys; }
+  try { all = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'friends.json'), 'utf-8')); } catch (e) { return keys; }
   if (!Array.isArray(all)) return keys;
   return keys.map((k, i) => {
     if (all.some((f) => f.key === k || f.avatar === k)) return k;
@@ -34,49 +53,295 @@ function resolveSelected(config) {
     return hit ? (hit.key || hit.avatar || k) : k;
   });
 }
-const MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'application/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.svg':'image/svg+xml','.ico':'image/x-icon'};
-function serveStatic(req,res) { let p = req.url==='/'?'/index.html':req.url; const fp = path.join(PUBLIC_DIR,p); if(!fp.startsWith(PUBLIC_DIR)){res.writeHead(403);res.end('Forbidden');return;} fs.readFile(fp,(err,data)=>{ if(err){res.writeHead(404);res.end('Not Found');return;} res.writeHead(200,{'Content-Type':MIME[path.extname(fp)]||'application/octet-stream'}); res.end(data); }); }
-function parseBody(req) { return new Promise((resolve,reject)=>{ let b=''; req.on('data',c=>b+=c); req.on('end',()=>{try{resolve(b?JSON.parse(b):{})}catch(e){reject(e)}}); req.on('error',reject); }); }
-async function handleAPI(req,res) {
-  const url = new URL(req.url,`http://localhost:${PORT}`); const pathname = url.pathname;
-  res.setHeader('Content-Type','application/json; charset=utf-8');
+
+let nextLogId = 1;
+const state = { running: false, busy: false, results: null, logs: [], currentSpark: null, stopRequested: false };
+function addLog(type, msg) {
+  state.logs.push({ id: nextLogId++, time: Date.now(), type, msg });
+  if (state.logs.length > 500) state.logs.shift();
+  console.log(`[${type}] ${msg}`);
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+function isLocalAllowed(req) {
+  const host = String(req.headers.host || '').toLowerCase();
+  if (!ALLOWED_HOSTS.has(host)) return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const u = new URL(origin);
+      if (!ALLOWED_HOSTS.has(u.host.toLowerCase())) return false;
+    } catch (e) { return false; }
+  }
+  return true;
+}
+
+function serveStatic(req, res) {
+  let pathname = '/';
+  try { pathname = new URL(req.url, `http://127.0.0.1:${PORT}`).pathname; } catch (e) { res.writeHead(400); res.end('Bad Request'); return; }
+  if (pathname === '/') pathname = '/index.html';
+  let relPath = pathname.replace(/^\/+/, '');
+  try { relPath = decodeURIComponent(relPath); } catch (e) { res.writeHead(400); res.end('Bad Request'); return; }
+  const fp = path.resolve(PUBLIC_DIR, relPath);
+  const rel = path.relative(PUBLIC_DIR, fp);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+  fs.readFile(fp, (err, data) => {
+    if (err) { res.writeHead(404); res.end('Not Found'); return; }
+    const ext = path.extname(fp);
+    if (ext === '.html') {
+      const html = data.toString('utf-8').replace('</head>', `<meta name="spark-token" content="${SESSION_TOKEN}"></head>`);
+      res.writeHead(200, { 'Content-Type': MIME[ext], 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    res.end(data);
+  });
+}
+
+function parseBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error('请求体过大（上限 1MB）'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const b = Buffer.concat(chunks).toString('utf-8');
+      try { resolve(b ? JSON.parse(b) : {}); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function saveFailureScreenshot(spark, tag) {
   try {
-    if(pathname==='/api/friends'&&req.method==='GET') { const spark=new SparkCore({show:false}); const friends=spark.loadCachedFriends(); const sent=readTodaySent(); friends.forEach(f=>f.sentToday=sent.includes(f.key)); res.writeHead(200); res.end(JSON.stringify(friends)); return; }
-    if(pathname==='/api/friends/refresh'&&req.method==='POST') {
-      if(state.busy){res.writeHead(409);res.end(JSON.stringify({error:'浏览器正忙'}));return;}
-      state.busy=true; res.writeHead(200); res.end(JSON.stringify({status:'refreshing'}));
-      (async()=>{ const spark=new SparkCore({show:true,onLog:m=>addLog('info',m)}); state.currentSpark=spark; try{await spark.launch();await spark.fetchAllFriends();addLog('success','好友列表刷新完成');}catch(e){addLog('error',`刷新失败: ${e.message}`);}finally{try{await spark.close();}catch(e){addLog('error',`关闭浏览器出错: ${e.message}`);}state.currentSpark=null;state.busy=false;} })(); return;
+    if (spark && spark.page) {
+      fs.mkdirSync(LOG_DIR, { recursive: true });
+      await spark.page.screenshot({ path: path.join(LOG_DIR, `fail-${tag}-${Date.now()}.png`), fullPage: false });
     }
-    if(pathname==='/api/config'&&req.method==='GET'){res.writeHead(200);res.end(JSON.stringify(readConfig()));return;}
-    if(pathname==='/api/config'&&req.method==='POST'){const b=await parseBody(req);writeConfig({message:b.message||'🔥',selectedFriends:b.selectedFriends||[],selectedNames:b.selectedNames||[],blacklist:b.blacklist||[]});res.writeHead(200);res.end(JSON.stringify({status:'ok'}));return;}
-    if(pathname==='/api/run'&&req.method==='POST'){
-      if(state.running||state.busy){res.writeHead(409);res.end(JSON.stringify({error:'正在运行中'}));return;}
-      const config=readConfig(); if(!config.selectedFriends||config.selectedFriends.length===0){res.writeHead(400);res.end(JSON.stringify({error:'未选择好友'}));return;}
-      const resolved=resolveSelected(config);
-      state.running=true;state.stopRequested=false;state.results=null;state.logs=[]; res.writeHead(200);res.end(JSON.stringify({status:'started'}));
-      (async()=>{ const spark=new SparkCore({show:false,onLog:m=>addLog('info',m)}); state.currentSpark=spark; try{ addLog('info',`启动续火花任务：发送「${config.message}」给 ${config.selectedFriends.length} 位好友`); await spark.launch(); if(!(await spark.ensureLoggedIn())){addLog('error','未检测到登录状态');state.results={success:[],failed:[],skipped:[]};}else{await new Promise(r=>setTimeout(r,6000));state.results=await spark.sendToFriends(resolved,config.message,config.blacklist||[]); try{const all=spark.loadCachedFriends();const nt={};all.forEach(f=>nt[f.name]=f.key);writeTodaySent([...new Set([...readTodaySent(),...state.results.success.map(n=>nt[n]).filter(k=>k)])]);}catch(e){}} }catch(e){addLog('error',`任务异常: ${e.message}`);state.results=state.results||{success:[],failed:[],skipped:[]};}finally{try{await spark.close();}catch(e){addLog('error',`关闭浏览器出错: ${e.message}`);}state.currentSpark=null;state.running=false;addLog('success',`任务结束：成功 ${state.results.success.length}，失败 ${state.results.failed.length}`);} })(); return;
+  } catch (e) { /* 忽略截图错误 */ }
+}
+
+async function runSilentBatch(logFn) {
+  logFn('=== 抖音续火花定时任务开始 ===');
+  let config;
+  try { config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')); }
+  catch (e) { logFn('配置文件读取失败'); return 1; }
+  const sf = resolveSelected(config);
+  if (sf.length === 0) { logFn('未选择任何好友'); return 2; }
+  logFn(`发送内容: ${config.message || '🔥'} | 选中好友: ${sf.length} 人`);
+  const spark = new SparkCore({ show: false, onLog: (m) => logFn(m, true) });
+  try {
+    await spark.launch();
+    if (!(await spark.ensureLoggedIn())) {
+      logFn('错误：未检测到登录状态，请打开控制台重新登录');
+      await saveFailureScreenshot(spark, 'login');
+      return 2;
     }
-    if(pathname==='/api/stop'&&req.method==='POST'){state.stopRequested=true;addLog('info','收到停止请求');res.writeHead(200);res.end(JSON.stringify({status:'stopping'}));return;}
-    // 逃生口：万一浏览器挂住导致 busy/running 一直为 true（表现为所有按钮都报"正忙"），
-    // 用它可以不重启程序就把状态清干净。
-    if(pathname==='/api/reset'&&req.method==='POST'){ if(state.currentSpark){try{await state.currentSpark.close();}catch(e){/* 忽略 */}} state.currentSpark=null;state.busy=false;state.running=false;state.stopRequested=false;addLog('info','已强制清除运行状态');res.writeHead(200);res.end(JSON.stringify({status:'ok'}));return;}
-    if(pathname==='/api/status'&&req.method==='GET'){res.writeHead(200);res.end(JSON.stringify({running:state.running,busy:state.busy,results:state.results,logs:state.logs.slice(-50)}));return;}
-    if(pathname==='/api/logs'&&req.method==='GET'){res.writeHead(200);res.end(JSON.stringify(state.logs));return;}
-    if(pathname==='/api/schedule'&&req.method==='GET'){res.writeHead(200);res.end(JSON.stringify(schedule.getSchedule()));return;}
-    if(pathname==='/api/schedule'&&req.method==='POST'){const b=await parseBody(req);if(!b.time||!/^([01]\d|2[0-3]):[0-5]\d$/.test(b.time)){res.writeHead(400);res.end(JSON.stringify({error:'时间格式不正确，应为 HH:MM（24小时制）'}));return;}try{const r=schedule.setSchedule(b.time);if(b.enabled===false){schedule.disableSchedule();r.enabled=false;}res.writeHead(200);res.end(JSON.stringify(r));}catch(e){res.writeHead(500);res.end(JSON.stringify({error:e.message}));}return;}
-    if(pathname==='/api/schedule'&&req.method==='DELETE'){const ok=schedule.deleteSchedule();res.writeHead(ok?200:500);res.end(JSON.stringify({success:ok}));return;}
-    if(pathname==='/api/schedule/enable'&&req.method==='POST'){const ok=schedule.enableSchedule();res.writeHead(ok?200:500);res.end(JSON.stringify({success:ok,schedule:schedule.getSchedule()}));return;}
-    if(pathname==='/api/schedule/disable'&&req.method==='POST'){const ok=schedule.disableSchedule();res.writeHead(ok?200:500);res.end(JSON.stringify({success:ok,schedule:schedule.getSchedule()}));return;}
-    res.writeHead(404);res.end(JSON.stringify({error:'Not Found'}));
-  }catch(e){res.writeHead(500);res.end(JSON.stringify({error:e.message}));}
+    await new Promise((r) => setTimeout(r, 6000));
+    const results = await spark.sendToFriends(sf, config.message || '🔥', config.blacklist || []);
+    logFn(`=== 任务结束：成功 ${results.success.length}，失败 ${results.failed.length}，跳过 ${results.skipped.length} ===`);
+    if (results.failed.length) logFn(`失败名单: ${results.failed.join(', ')}`);
+    const okKeys = (results.successKeys && results.successKeys.length) ? results.successKeys : [];
+    if (okKeys.length) {
+      writeTodaySent([...new Set([...readTodaySent(), ...okKeys])]);
+    }
+    return 0;
+  } catch (e) {
+    logFn(`任务异常: ${e.message}`);
+    await saveFailureScreenshot(spark, 'error');
+    return 1;
+  } finally {
+    await spark.close();
+  }
 }
-const server = http.createServer((req,res)=>{ if(req.url.startsWith('/api/')) handleAPI(req,res); else serveStatic(req,res); });
-function openBrowser() { const u=`http://localhost:${PORT}`; exec(process.platform==='win32'?`start "" "${u}"`:process.platform==='darwin'?`open "${u}"`:`xdg-open "${u}"`,err=>{if(err)console.log(`请手动打开: ${u}`)}); }
-if(process.argv.includes('--silent')) {
-  const LOG_DIR=path.join(DATA_DIR,'logs'); fs.mkdirSync(LOG_DIR,{recursive:true}); const lp=path.join(LOG_DIR,new Date().toISOString().slice(0,10)+'.log');
-  function sl(m,raw){const l=raw?m:`[${new Date().toLocaleString('zh-CN',{hour12:false})}] ${m}`;console.log(l);try{fs.appendFileSync(lp,l+'\n','utf-8');}catch(e){}}
-  (async()=>{ sl('=== 抖音续火花定时任务开始 ==='); let config; try{config=JSON.parse(fs.readFileSync(CONFIG_FILE,'utf-8'));}catch(e){sl('配置文件读取失败');process.exit(1);} const sf=resolveSelected(config); if(sf.length===0){sl('未选择任何好友');process.exit(2);} sl(`发送内容: ${config.message||'🔥'} | 选中好友: ${sf.length} 人`); const spark=new SparkCore({show:false,onLog:m=>sl(m,true)}); try{await spark.launch();if(!(await spark.ensureLoggedIn())){sl('错误：未检测到登录状态');process.exitCode=2;return;}await new Promise(r=>setTimeout(r,6000));const results=await spark.sendToFriends(sf,config.message||'🔥',config.blacklist||[]);sl(`=== 任务结束：成功 ${results.success.length}，失败 ${results.failed.length}，跳过 ${results.skipped.length} ===`);try{const all=spark.loadCachedFriends();const nt={};all.forEach(f=>nt[f.name]=f.key);writeTodaySent([...new Set([...readTodaySent(),...results.success.map(n=>nt[n]).filter(k=>k)])]);}catch(e){}}catch(e){sl(`任务异常: ${e.message}`);process.exitCode=1;}finally{await spark.close();} })();
-} else {
-  server.listen(PORT,()=>{ console.log('========================================'); console.log('  抖音续火花控制台已启动'); console.log(`  地址: http://localhost:${PORT}`); console.log('  浏览器将自动打开'); console.log('========================================'); setTimeout(openBrowser,1000); });
-  process.on('SIGINT',async()=>{console.log('\n正在关闭...');if(state.currentSpark)await state.currentSpark.close();server.close();process.exit(0);});
+
+async function handleAPI(req, res) {
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  const pathname = url.pathname;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+  if (!isLocalAllowed(req)) {
+    res.writeHead(403);
+    res.end(JSON.stringify({ error: '仅允许本机控制台访问' }));
+    return;
+  }
+  if (req.method !== 'GET' && req.headers['x-session-token'] !== SESSION_TOKEN) {
+    res.writeHead(403);
+    res.end(JSON.stringify({ error: '会话令牌无效，请刷新控制台页面' }));
+    return;
+  }
+
+  try {
+    if (pathname === '/api/friends' && req.method === 'GET') {
+      const spark = new SparkCore({ show: false });
+      const friends = spark.loadCachedFriends();
+      const sent = readTodaySent();
+      friends.forEach((f) => { f.sentToday = sent.includes(f.key); });
+      res.writeHead(200); res.end(JSON.stringify(friends)); return;
+    }
+    if (pathname === '/api/friends/refresh' && req.method === 'POST') {
+      if (state.busy) { res.writeHead(409); res.end(JSON.stringify({ error: '浏览器正忙' })); return; }
+      state.busy = true; res.writeHead(200); res.end(JSON.stringify({ status: 'refreshing' }));
+      (async () => {
+        const spark = new SparkCore({ show: true, onLog: (m) => addLog('info', m) });
+        state.currentSpark = spark;
+        try { await spark.launch(); await spark.fetchAllFriends(); addLog('success', '好友列表刷新完成'); }
+        catch (e) { addLog('error', `刷新失败: ${e.message}`); await saveFailureScreenshot(spark, 'refresh'); }
+        finally {
+          try { await spark.close(); } catch (e) { addLog('error', `关闭浏览器出错: ${e.message}`); }
+          state.currentSpark = null; state.busy = false;
+        }
+      })();
+      return;
+    }
+    if (pathname === '/api/config' && req.method === 'GET') { res.writeHead(200); res.end(JSON.stringify(readConfig())); return; }
+    if (pathname === '/api/config' && req.method === 'POST') {
+      const b = await parseBody(req);
+      writeConfig({ message: b.message || '🔥', selectedFriends: b.selectedFriends || [], selectedNames: b.selectedNames || [], blacklist: b.blacklist || [] });
+      res.writeHead(200); res.end(JSON.stringify({ status: 'ok' })); return;
+    }
+    if (pathname === '/api/run' && req.method === 'POST') {
+      if (state.running || state.busy) { res.writeHead(409); res.end(JSON.stringify({ error: '正在运行中' })); return; }
+      const config = readConfig();
+      if (!config.selectedFriends || config.selectedFriends.length === 0) { res.writeHead(400); res.end(JSON.stringify({ error: '未选择好友' })); return; }
+      const resolved = resolveSelected(config);
+      state.running = true; state.stopRequested = false; state.results = null; state.logs = [];
+      res.writeHead(200); res.end(JSON.stringify({ status: 'started' }));
+      (async () => {
+        const spark = new SparkCore({ show: false, onLog: (m) => addLog('info', m) });
+        state.currentSpark = spark;
+        try {
+          addLog('info', `启动续火花任务：发送「${config.message}」给 ${config.selectedFriends.length} 位好友`);
+          await spark.launch();
+          if (!(await spark.ensureLoggedIn())) {
+            addLog('error', '未检测到登录状态');
+            await saveFailureScreenshot(spark, 'login');
+            state.results = { success: [], successKeys: [], failed: [], skipped: [] };
+          } else {
+            await new Promise((r) => setTimeout(r, 6000));
+            state.results = await spark.sendToFriends(resolved, config.message, config.blacklist || [], { shouldStop: () => state.stopRequested });
+            const okKeys = (state.results.successKeys && state.results.successKeys.length) ? state.results.successKeys : [];
+            if (okKeys.length) writeTodaySent([...new Set([...readTodaySent(), ...okKeys])]);
+          }
+        } catch (e) {
+          addLog('error', `任务异常: ${e.message}`);
+          await saveFailureScreenshot(spark, 'run');
+          state.results = state.results || { success: [], successKeys: [], failed: [], skipped: [] };
+        } finally {
+          try { await spark.close(); } catch (e) { addLog('error', `关闭浏览器出错: ${e.message}`); }
+          state.currentSpark = null; state.running = false;
+          addLog('success', `任务结束：成功 ${state.results.success.length}，失败 ${state.results.failed.length}`);
+        }
+      })();
+      return;
+    }
+    if (pathname === '/api/stop' && req.method === 'POST') {
+      state.stopRequested = true;
+      addLog('info', '收到停止请求，将在当前步骤完成后立即中止');
+      res.writeHead(200); res.end(JSON.stringify({ status: 'stopping' })); return;
+    }
+    if (pathname === '/api/reset' && req.method === 'POST') {
+      if (state.currentSpark) { try { await state.currentSpark.close(); } catch (e) { /* 忽略 */ } }
+      state.currentSpark = null; state.busy = false; state.running = false; state.stopRequested = false;
+      addLog('info', '已强制清除运行状态');
+      res.writeHead(200); res.end(JSON.stringify({ status: 'ok' })); return;
+    }
+    if (pathname === '/api/status' && req.method === 'GET') {
+      const afterId = Number(url.searchParams.get('after') || 0);
+      const logs = afterId > 0 ? state.logs.filter((l) => l.id > afterId) : state.logs.slice(-100);
+      res.writeHead(200);
+      res.end(JSON.stringify({ running: state.running, busy: state.busy, stopRequested: state.stopRequested, results: state.results, logs }));
+      return;
+    }
+    if (pathname === '/api/logs' && req.method === 'GET') { res.writeHead(200); res.end(JSON.stringify(state.logs)); return; }
+    if (pathname === '/api/schedule' && req.method === 'GET') { res.writeHead(200); res.end(JSON.stringify(schedule.getSchedule())); return; }
+    if (pathname === '/api/schedule' && req.method === 'POST') {
+      const b = await parseBody(req);
+      if (!b.time || !/^([01]\d|2[0-3]):[0-5]\d$/.test(b.time)) {
+        res.writeHead(400); res.end(JSON.stringify({ error: '时间格式不正确，应为 HH:MM（24小时制）' })); return;
+      }
+      const r = schedule.setSchedule(b.time);
+      if (b.enabled === false) { schedule.disableSchedule(); r.enabled = false; }
+      res.writeHead(200); res.end(JSON.stringify(r)); return;
+    }
+    if (pathname === '/api/schedule' && req.method === 'DELETE') {
+      const ok = schedule.deleteSchedule();
+      res.writeHead(ok ? 200 : 500); res.end(JSON.stringify({ success: ok })); return;
+    }
+    if (pathname === '/api/schedule/enable' && req.method === 'POST') {
+      const ok = schedule.enableSchedule();
+      res.writeHead(ok ? 200 : 500); res.end(JSON.stringify({ success: ok, schedule: schedule.getSchedule() })); return;
+    }
+    if (pathname === '/api/schedule/disable' && req.method === 'POST') {
+      const ok = schedule.disableSchedule();
+      res.writeHead(ok ? 200 : 500); res.end(JSON.stringify({ success: ok, schedule: schedule.getSchedule() })); return;
+    }
+    res.writeHead(404); res.end(JSON.stringify({ error: 'Not Found' }));
+  } catch (e) {
+    res.writeHead(500); res.end(JSON.stringify({ error: e.message }));
+  }
 }
+
+const server = http.createServer((req, res) => {
+  if (req.url.startsWith('/api/')) handleAPI(req, res);
+  else serveStatic(req, res);
+});
+
+function openBrowser() {
+  const u = `http://127.0.0.1:${PORT}`;
+  exec(process.platform === 'win32' ? `start "" "${u}"` : process.platform === 'darwin' ? `open "${u}"` : `xdg-open "${u}"`, (err) => {
+    if (err) console.log(`请手动打开: ${u}`);
+  });
+}
+
+if (require.main === module) {
+  if (process.argv.includes('--silent')) {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const lp = path.join(LOG_DIR, new Date().toISOString().slice(0, 10) + '.log');
+    const sl = (m, raw) => {
+      const l = raw ? m : `[${new Date().toLocaleString('zh-CN', { hour12: false })}] ${m}`;
+      console.log(l);
+      try { fs.appendFileSync(lp, l + '\n', 'utf-8'); } catch (e) { /* 忽略 */ }
+    };
+    runSilentBatch(sl).then((code) => { process.exitCode = code; });
+  } else {
+    server.listen(PORT, HOST, () => {
+      console.log('========================================');
+      console.log('  抖音续火花控制台已启动（仅限本机访问）');
+      console.log(`  地址: http://127.0.0.1:${PORT}`);
+      console.log('  浏览器将自动打开');
+      console.log('========================================');
+      setTimeout(openBrowser, 1000);
+    });
+    process.on('SIGINT', async () => {
+      console.log('\n正在关闭...');
+      if (state.currentSpark) await state.currentSpark.close();
+      server.close();
+      process.exit(0);
+    });
+  }
+}
+
+module.exports = { server, isLocalAllowed, parseBody, SESSION_TOKEN, runSilentBatch, addLog, state, resolveSelected };

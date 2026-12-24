@@ -207,8 +207,11 @@ class SparkCore {
   }
 
   // 给指定好友列表发消息
-  async sendToFriends(friendKeys, message, blacklist = []) {
-    const results = { success: [], failed: [], skipped: [] };
+  async sendToFriends(friendKeys, message, blacklist = [], opts = {}) {
+    const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : () => false;
+    const results = { success: [], successKeys: [], failed: [], skipped: [] };
+    const seenConvKeys = new Set();
+    let staleScrolls = 0;
     const blackSet = new Set(blacklist);
     const done = new Set();
     let emptyCount = 0;
@@ -281,6 +284,7 @@ class SparkCore {
     } catch (e) { /* 忽略 */ }
 
     for (let round = 0; round < 200; round++) {
+      if (shouldStop()) { this.log('已按用户请求停止任务'); break; }
       // 用已处理数量判断是否完成
       if (done.size >= friendKeys.length) {
         this.log('所有选中好友已处理完毕');
@@ -315,9 +319,14 @@ class SparkCore {
         await this.scrollListDown();
         await sleep(1000);
         const after = await this.readVisibleConversations();
+        let addedNew = 0;
+        after.forEach((c) => {
+          const ck = (c.avatar || '') + '|' + (c.name || '');
+          if (!seenConvKeys.has(ck)) { seenConvKeys.add(ck); addedNew++; }
+        });
         const hasPending = after.some((c) => matchFriend(c) !== null);
-        // 滚动到底且没有待处理好友时，检查是否还有找不到的好友
-        if (!hasPending && after.length > 0 && after.length <= convs.length) {
+        staleScrolls = addedNew === 0 ? staleScrolls + 1 : 0;
+        if (!hasPending && staleScrolls >= 3) {
           const missing = friendKeys.filter((k) => !done.has(k));
           if (missing.length > 0) {
             this.log(`警告：${missing.length}个好友在会话列表中找不到（可能已删除），跳过`);
@@ -358,6 +367,7 @@ class SparkCore {
       let ok = false;
       let lastErr = '';
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (shouldStop()) break;
         try {
           await this.sendToCurrent(message);
           ok = true;
@@ -374,6 +384,7 @@ class SparkCore {
         const tag = target.streak ? `（火花 ${target.streak}天）` : '';
         this.log(`已发送: ${target.name} ${tag}`);
         results.success.push(target.name);
+        results.successKeys.push(targetKey);
       } else {
         this.log(`发送失败: ${target.name}（${lastErr}）`);
         results.failed.push(target.name);

@@ -1,4 +1,11 @@
 const API = '';
+const SESSION_TOKEN = (document.querySelector('meta[name="spark-token"]') || {}).content || '';
+function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET' && SESSION_TOKEN) headers['X-Session-Token'] = SESSION_TOKEN;
+  return fetch(url, Object.assign({}, opts, { headers }));
+}
+let lastLogId = 0;
 let friends = [];
 let config = { message: '🔥', selectedFriends: [], selectedNames: [], blacklist: [] };
 let isRunning = false, refreshBusy = false, logPollTimer = null;
@@ -10,12 +17,12 @@ const scheduleEmpty = $('scheduleEmpty'), scheduleInfo = $('scheduleInfo'), sche
 const newScheduleTime = $('newScheduleTime'), editScheduleTime = $('editScheduleTime');
 
 async function init() { await loadConfig(); await loadFriends(); await loadSchedule(); bindEvents(); updateUI(); }
-async function loadConfig() { try { const res = await fetch(`${API}/api/config`); config = await res.json(); messageInput.value = config.message || '🔥'; } catch (e) { console.error(e); } }
+async function loadConfig() { try { const res = await apiFetch(`${API}/api/config`); config = await res.json(); messageInput.value = config.message || '🔥'; } catch (e) { console.error(e); } }
 // 选中状态恢复：优先按 key；key 对不上时按保存下来的昵称兜底。
 // 抖音好友换头像会让头像哈希（key）变化，旧版此时会把该好友默默显示成未勾选，
 // 点「立即运行一次」时还会先存一次配置，把他从选中名单里永久抹掉。
 async function loadFriends() {
-  try { const res = await fetch(`${API}/api/friends`); friends = await res.json(); } catch (e) { friends = []; }
+  try { const res = await apiFetch(`${API}/api/friends`); friends = await res.json(); } catch (e) { friends = []; }
   const savedKeys = config.selectedFriends || [];
   const savedNames = config.selectedNames || [];
   friends.forEach((f) => { f.selected = savedKeys.includes(f.key) || savedNames.includes(f.name); });
@@ -31,10 +38,10 @@ function renderFriends(filter = '') {
   }
   emptyState.style.display = 'none';
   friendsList.innerHTML = filtered.map((f) => `
-    <div class="friend-card ${f.selected ? 'selected' : ''}" data-key="${f.key}">
+    <div class="friend-card ${f.selected ? 'selected' : ''}" data-key="${escapeHtml(f.key)}">
       <div class="friend-checkbox"></div>
-      ${f.avatarFull ? `<img class="friend-avatar" src="${f.avatarFull}" alt="${f.name}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` : ''}
-      <div class="friend-avatar-placeholder" style="${f.avatarFull ? 'display:none' : ''}">${f.name.charAt(0)}</div>
+      ${f.avatarFull && /^https?:\/\//i.test(f.avatarFull) ? `<img class="friend-avatar" src="${escapeHtml(f.avatarFull)}" alt="${escapeHtml(f.name)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` : ''}
+      <div class="friend-avatar-placeholder" style="${f.avatarFull && /^https?:\/\//i.test(f.avatarFull) ? 'display:none' : ''}">${escapeHtml((f.name || '?').charAt(0))}</div>
       <div class="friend-info">
         <div class="friend-name">${escapeHtml(f.name)}</div>
         <div class="friend-meta">${f.streak ? `<span class="streak-badge ${f.sentToday ? 'sent' : 'unsent'}">🔥 ${f.streak}天</span>` : `<span class="streak-badge no-streak">无火花</span>`}</div>
@@ -58,6 +65,7 @@ function bindEvents() {
   $('saveBtn').addEventListener('click', saveConfig);
   runBtn.addEventListener('click', runSpark);
   stopBtn.addEventListener('click', stopSpark);
+  const ovStop = $('overlayStopBtn'); if (ovStop) ovStop.addEventListener('click', stopSpark);
   $('clearLogBtn').addEventListener('click', () => { logBox.innerHTML = '<div class="log-empty">暂无日志</div>'; });
   $('createScheduleBtn').addEventListener('click', createSchedule);
   $('saveScheduleBtn').addEventListener('click', saveSchedule);
@@ -72,10 +80,16 @@ async function apiError(res) {
 
 // 把 /api/status 里尚未显示过的日志追加到日志框
 async function pullLogs() {
-  const s = await (await fetch(`${API}/api/status`)).json();
+  const s = await (await apiFetch(`${API}/api/status?after=${lastLogId}`)).json();
   if (s.logs && s.logs.length > 0) {
     const le = logBox.querySelector('.log-empty'); if (le) le.remove();
-    s.logs.forEach((line) => { if (!logBox.dataset.lastLog || line.time > logBox.dataset.lastLog) { addLog(line.type || 'info', line.msg); logBox.dataset.lastLog = line.time; } });
+    s.logs.forEach((line) => {
+      const lid = Number(line.id || 0);
+      if (lid > lastLogId || !lid) {
+        addLog(line.type || 'info', line.msg);
+        if (lid > lastLogId) lastLogId = lid;
+      }
+    });
   }
   return s;
 }
@@ -97,17 +111,17 @@ async function refreshFriends() {
   if (isRunning || refreshBusy) return;
   refreshBusy = true;
   $('refreshBtn').disabled = true;
-  logBox.innerHTML = ''; logBox.dataset.lastLog = '';
+  logBox.innerHTML = ''; lastLogId = 0;
   showOverlay('正在从抖音读取好友列表...'); setStatus('running', '读取中');
   addLog('info', '开始刷新好友列表，请稍候（通常 10-30 秒；需要扫码登录时会更久）...');
   try {
-    const res = await fetch(`${API}/api/friends/refresh`, { method: 'POST' });
+    const res = await apiFetch(`${API}/api/friends/refresh`, { method: 'POST' });
     if (!res.ok) {
       addLog('error', `刷新失败：${await apiError(res)}`);
       if (res.status === 409) {
         addLog('info', '上一次操作还没结束（也可能正在等你扫码登录）。等它跑完即可。');
         if (confirm('上一次操作似乎一直没结束。\n\n点「确定」会强制结束它，然后你可以重新点「刷新好友」。\n如果你此刻正在弹出的浏览器窗口里扫码登录，请点「取消」。')) {
-          await fetch(`${API}/api/reset`, { method: 'POST' });
+          await apiFetch(`${API}/api/reset`, { method: 'POST' });
           addLog('info', '已强制清除运行状态，请再点一次「刷新好友」');
         }
       }
@@ -130,7 +144,7 @@ async function saveConfig() {
   const selectedFriends = picked.map((f) => f.key);
   // 同时保存昵称：好友换头像导致 key 变化时，用它把选中状态和后端匹配都认回来
   const newConfig = { message: messageInput.value || '🔥', selectedFriends, selectedNames: picked.map((f) => f.name), blacklist: config.blacklist || [] };
-  try { const res = await fetch(`${API}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(newConfig) }); if (res.ok) { config = newConfig; addLog('success', `设置已保存：发送「${newConfig.message}」，选中 ${selectedFriends.length} 位好友`); } else addLog('error', '保存失败'); }
+  try { const res = await apiFetch(`${API}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(newConfig) }); if (res.ok) { config = newConfig; addLog('success', `设置已保存：发送「${newConfig.message}」，选中 ${selectedFriends.length} 位好友`); } else addLog('error', '保存失败'); }
   catch (e) { addLog('error', `保存失败: ${e.message}`); }
 }
 
@@ -141,9 +155,9 @@ async function runSpark() {
   if (selectedFriends.length === 0) { alert('请先选择好友'); return; }
   await saveConfig();
   isRunning = true; runBtn.style.display = 'none'; stopBtn.style.display = 'block'; setStatus('running', '运行中');
-  showOverlay(`正在给 ${selectedFriends.length} 位好友发送消息...`); logBox.innerHTML = ''; logBox.dataset.lastLog = '';
+  showOverlay(`正在给 ${selectedFriends.length} 位好友发送消息...`); logBox.innerHTML = ''; lastLogId = 0;
   addLog('info', `开始运行：给 ${selectedFriends.length} 位好友发送「${messageInput.value}」`);
-  try { const res = await fetch(`${API}/api/run`, { method: 'POST' }); if (!res.ok) { const err = new Error(await apiError(res)); err.status = res.status; throw err; } }
+  try { const res = await apiFetch(`${API}/api/run`, { method: 'POST' }); if (!res.ok) { const err = new Error(await apiError(res)); err.status = res.status; throw err; } }
   catch (e) {
     addLog('error', `启动失败：${e.message}`);
     if (e.status === 409) addLog('info', '上一次操作还没结束。等它跑完即可；若长时间卡住，可在「刷新好友」处选择强制结束。');
@@ -151,7 +165,7 @@ async function runSpark() {
   }
   logPollTimer = setInterval(pollStatus, 1500);
 }
-async function stopSpark() { try { await fetch(`${API}/api/stop`, { method: 'POST' }); addLog('info', '正在停止...'); } catch (e) { /* 忽略 */ } }
+async function stopSpark() { try { await apiFetch(`${API}/api/stop`, { method: 'POST' }); addLog('info', '正在停止...'); } catch (e) { /* 忽略 */ } }
 
 async function pollStatus() {
   try {
@@ -169,7 +183,7 @@ function showOverlay(text) { overlayText.textContent = text; overlay.style.displ
 function hideOverlay() { overlay.style.display = 'none'; }
 function escapeHtml(str) { const div = document.createElement('div'); div.textContent = str; return div.innerHTML; }
 
-async function loadSchedule() { try { const res = await fetch(`${API}/api/schedule`); renderSchedule(await res.json()); } catch (e) { console.error(e); } }
+async function loadSchedule() { try { const res = await apiFetch(`${API}/api/schedule`); renderSchedule(await res.json()); } catch (e) { console.error(e); } }
 function renderSchedule(data) {
   if (data.error) addLog('error', `读取定时任务失败：${data.error}`);
   if (!data.exists) { scheduleEmpty.style.display = 'block'; scheduleInfo.style.display = 'none'; return; }
@@ -180,18 +194,18 @@ function renderSchedule(data) {
 }
 async function createSchedule() {
   const time = newScheduleTime.value; if (!time) { alert('请选择时间'); return; }
-  try { const res = await fetch(`${API}/api/schedule`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ time }) }); if (res.ok) { renderSchedule(await res.json()); addLog('success', `定时任务已创建：每天 ${time}`); } else { const e = await res.json(); alert(`创建失败：${e.error}`); } } catch (e) { alert(`创建失败：${e.message}`); }
+  try { const res = await apiFetch(`${API}/api/schedule`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ time }) }); if (res.ok) { renderSchedule(await res.json()); addLog('success', `定时任务已创建：每天 ${time}`); } else { const e = await res.json(); alert(`创建失败：${e.error}`); } } catch (e) { alert(`创建失败：${e.message}`); }
 }
 async function saveSchedule() {
   const time = editScheduleTime.value; if (!time) { alert('请选择时间'); return; }
-  try { const res = await fetch(`${API}/api/schedule`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ time }) }); if (res.ok) { renderSchedule(await res.json()); addLog('success', `定时任务已更新：每天 ${time}`); } else { const e = await res.json(); alert(`保存失败：${e.error}`); } } catch (e) { alert(`保存失败：${e.message}`); }
+  try { const res = await apiFetch(`${API}/api/schedule`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ time }) }); if (res.ok) { renderSchedule(await res.json()); addLog('success', `定时任务已更新：每天 ${time}`); } else { const e = await res.json(); alert(`保存失败：${e.error}`); } } catch (e) { alert(`保存失败：${e.message}`); }
 }
 async function toggleSchedule() {
   const on = scheduleState.textContent === '已启用';
-  try { const res = await fetch(`${API}/api/schedule/${on ? 'disable' : 'enable'}`, { method: 'POST' }); if (res.ok) { const d = await res.json(); renderSchedule(d.schedule); addLog('info', `定时任务已${on ? '禁用' : '启用'}`); } } catch (e) { alert(`操作失败：${e.message}`); }
+  try { const res = await apiFetch(`${API}/api/schedule/${on ? 'disable' : 'enable'}`, { method: 'POST' }); if (res.ok) { const d = await res.json(); renderSchedule(d.schedule); addLog('info', `定时任务已${on ? '禁用' : '启用'}`); } } catch (e) { alert(`操作失败：${e.message}`); }
 }
 async function deleteSchedule() {
   if (!confirm('确定删除定时任务？')) return;
-  try { const res = await fetch(`${API}/api/schedule`, { method: 'DELETE' }); if (res.ok) { scheduleEmpty.style.display = 'block'; scheduleInfo.style.display = 'none'; addLog('info', '定时任务已删除'); } } catch (e) { alert(`删除失败：${e.message}`); }
+  try { const res = await apiFetch(`${API}/api/schedule`, { method: 'DELETE' }); if (res.ok) { scheduleEmpty.style.display = 'block'; scheduleInfo.style.display = 'none'; addLog('info', '定时任务已删除'); } } catch (e) { alert(`删除失败：${e.message}`); }
 }
 init();

@@ -70,10 +70,11 @@ function setSchedule(time) {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error('时间格式不正确，应为 HH:MM（24小时制，如 22:30）');
 
   // 源码模式下 EXEC_ARGS 为空字符串，不能传 -Argument ''，否则 PowerShell 直接报参数为空错误
-  const argPart = EXEC_ARGS ? ` -Argument '${EXEC_ARGS}'` : '';
+  const psEsc = (s) => String(s || '').replace(/'/g, "''");
+  const argPart = EXEC_ARGS ? ` -Argument '${psEsc(EXEC_ARGS)}'` : '';
   const script = `
 $ErrorActionPreference = 'Stop'
-$action = New-ScheduledTaskAction -Execute '${EXEC_PATH}'${argPart} -WorkingDirectory '${WORK_DIR}'
+$action = New-ScheduledTaskAction -Execute '${psEsc(EXEC_PATH)}'${argPart} -WorkingDirectory '${psEsc(WORK_DIR)}'
 $trigger = New-ScheduledTaskTrigger -Daily -At '${time}'
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 5)
