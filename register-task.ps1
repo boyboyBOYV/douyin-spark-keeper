@@ -1,9 +1,14 @@
-# 创建/更新抖音续火花定时任务
+﻿# 创建/更新抖音续火花定时任务
 # 由 setup.bat 调用，也可单独运行：powershell -ExecutionPolicy Bypass -File register-task.ps1
 param(
     [string]$TaskName = "DouyinSparkDaily",
     [string]$RunTime = "22:30"
 )
+
+if ($RunTime -notmatch '^([01]\d|2[0-3]):[0-5]\d$') {
+    Write-Host "错误：RunTime 格式不正确，应为 HH:MM（24小时制，如 22:30）" -ForegroundColor Red
+    exit 1
+}
 
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $batPath = Join-Path $dir "run-silent.bat"

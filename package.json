@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node app.js",
     "silent": "node app.js --silent",
-    "build": "pkg . --targets node18-win-x64 --output dist/douyin-spark-keeper.exe",
+    "test": "node tests/test_spark.js",
+    "build": "pkg . --targets node20-win-x64 --output dist/douyin-spark-keeper.exe",
     "build:icon": "node tools/build-icon.js assets/icon.ico && node tools/apply-icon.js dist/douyin-spark-keeper.exe assets/icon.ico"
   },
   "pkg": {
@@ -15,7 +16,7 @@
       "public/**/*"
     ],
     "targets": [
-      "node18-win-x64"
+      "node20-win-x64"
     ],
     "outputPath": "dist"
   },
@@ -25,14 +26,13 @@
     "automation"
   ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "playwright": "1.48.0"
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",
     "@yao-pkg/pkg": "^6.23.0",
-    "pkg": "^5.8.1",
     "resedit": "^3.1.1"
   }
 }

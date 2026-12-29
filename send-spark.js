@@ -10,6 +10,7 @@ const path = require('path');
 const ROOT = __dirname;
 const PROFILE_DIR = path.join(ROOT, '.browser-profile');
 const LOG_DIR = path.join(ROOT, 'logs');
+const TODAY_SENT_FILE = path.join(ROOT, 'today_sent.json');
 const CHAT_URL = 'https://www.douyin.com/chat';
 const MAX_ROUNDS = 200;
 
@@ -17,8 +18,27 @@ const argv = process.argv.slice(2);
 const SHOW = argv.includes('--show') || argv.includes('--login');
 const LOGIN_MODE = argv.includes('--login');
 
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function readTodaySent() {
+  try {
+    const d = JSON.parse(fs.readFileSync(TODAY_SENT_FILE, 'utf-8'));
+    return d.date === todayStr() && Array.isArray(d.friends) ? d.friends : [];
+  } catch (e) { return []; }
+}
+function writeTodaySent(keys) {
+  fs.writeFileSync(TODAY_SENT_FILE, JSON.stringify({ date: todayStr(), friends: keys }, null, 2), 'utf-8');
+}
+function getHash(s) {
+  if (!s) return '';
+  if (s.includes('/')) return s.split('/').pop().split('~')[0];
+  return s;
+}
+
 // 读取配置
-let config = { message: '🔥', blacklist: [] };
+let config = { message: '🔥', selectedFriends: [], selectedNames: [], blacklist: [] };
 try {
   config = Object.assign(config, JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf-8')));
 } catch (e) {
@@ -26,9 +46,23 @@ try {
 }
 const MESSAGE = config.message || '🔥';
 const BLACKLIST = new Set(config.blacklist || []);
+const selectedFriends = Array.isArray(config.selectedFriends) ? config.selectedFriends : [];
+const selectedNames = Array.isArray(config.selectedNames) ? config.selectedNames : [];
+const hasSelection = selectedFriends.length > 0 || selectedNames.length > 0;
+const selectedKeySet = new Set(selectedFriends.map(getHash).filter(Boolean));
+const selectedRawSet = new Set(selectedFriends);
+const selectedNameSet = new Set(selectedNames);
+
+function isSelected(c) {
+  if (!hasSelection) return true;
+  const h = getHash(c.avatar);
+  if (h && (selectedKeySet.has(h) || selectedRawSet.has(c.avatar))) return true;
+  if (c.name && (selectedNameSet.has(c.name) || selectedRawSet.has(c.name))) return true;
+  return false;
+}
 
 fs.mkdirSync(LOG_DIR, { recursive: true });
-const logPath = path.join(LOG_DIR, new Date().toISOString().slice(0, 10) + '.log');
+const logPath = path.join(LOG_DIR, todayStr() + '.log');
 function log(msg) {
   const line = `[${new Date().toLocaleString('zh-CN', { hour12: false })}] ${msg}`;
   console.log(line);
@@ -145,6 +179,8 @@ async function scrollListDown(page) {
     log('登录状态正常，加载会话列表...');
     await sleep(6000);
 
+    const alreadySent = new Set(readTodaySent());
+    const sentTodayKeys = new Set(alreadySent);
     const done = new Set();
     let noChangeTimes = 0;
     let prevKeys = new Set();
@@ -152,7 +188,7 @@ async function scrollListDown(page) {
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const convs = await readConversations(page);
       const target = convs.find((c) => {
-        const key = c.avatar || c.name;
+        const key = getHash(c.avatar) || c.name;
         return !done.has(key);
       });
 
@@ -161,7 +197,7 @@ async function scrollListDown(page) {
         log('当前可见会话均已处理，尝试向下滚动加载...');
         await scrollListDown(page);
         const after = await readConversations(page);
-        const afterKeys = new Set(after.map((c) => c.avatar || c.name));
+        const afterKeys = new Set(after.map((c) => getHash(c.avatar) || c.name));
         let changed = false;
         afterKeys.forEach((k) => { if (!prevKeys.has(k)) changed = true; });
         if (!changed) {
@@ -177,8 +213,20 @@ async function scrollListDown(page) {
         continue;
       }
 
-      const key = target.avatar || target.name;
+      const key = getHash(target.avatar) || target.name;
       prevKeys.add(key);
+
+      if (hasSelection && !isSelected(target)) {
+        done.add(key);
+        continue;
+      }
+
+      if (alreadySent.has(key)) {
+        log(`跳过（今日已发送）: ${target.name}`);
+        results.skipped.push(target.name);
+        done.add(key);
+        continue;
+      }
 
       if (BLACKLIST.has(target.name)) {
         log(`跳过（黑名单）: ${target.name}`);
@@ -189,7 +237,7 @@ async function scrollListDown(page) {
 
       // 点击该会话（重新定位元素，按名称+索引匹配）
       const convsNow = await readConversations(page);
-      const idx = convsNow.findIndex((c) => (c.avatar || c.name) === key);
+      const idx = convsNow.findIndex((c) => (getHash(c.avatar) || c.name) === key);
       if (idx === -1) {
         done.add(key);
         continue;
@@ -198,6 +246,9 @@ async function scrollListDown(page) {
         await page.locator('[data-e2e="conversation-item"]').nth(idx).click();
       } catch (e) {
         log(`点击会话失败: ${target.name} -> ${e.message}`);
+        results.failed.push(target.name);
+        done.add(key);
+        continue;
       }
       await sleep(2500);
 
@@ -220,6 +271,8 @@ async function scrollListDown(page) {
         const tag = target.streak ? `（火花 ${target.streak}天）` : '';
         log(`已发送: ${target.name} ${tag}`);
         results.success.push(target.name);
+        sentTodayKeys.add(key);
+        writeTodaySent([...sentTodayKeys]);
       } else {
         log(`发送失败: ${target.name}（${lastErr}）`);
         results.failed.push(target.name);

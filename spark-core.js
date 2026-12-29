@@ -361,6 +361,8 @@ class SparkCore {
         await this.page.locator('[data-e2e="conversation-item"]').nth(idx).click();
       } catch (e) {
         this.log(`点击会话失败: ${target.name} -> ${e.message}`);
+        results.failed.push(target.name);
+        continue;
       }
       await sleep(2500);
 

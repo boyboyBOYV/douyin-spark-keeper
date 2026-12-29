@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check
+        run: |
+          node --check app.js
+          node --check spark-core.js
+          node --check schedule.js
+          node --check run-silent.js
+          node --check send-spark.js
+          node --check public/app.js
+      - name: Unit tests
+        run: node tests/test_spark.js

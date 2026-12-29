@@ -55,6 +55,7 @@ function resolveSelected(config) {
 }
 
 let nextLogId = 1;
+let activeTaskId = 0;
 const state = { running: false, busy: false, results: null, logs: [], currentSpark: null, stopRequested: false };
 function addLog(type, msg) {
   state.logs.push({ id: nextLogId++, time: Date.now(), type, msg });
@@ -87,6 +88,11 @@ function isLocalAllowed(req) {
 }
 
 function serveStatic(req, res) {
+  if (!isLocalAllowed(req)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
   let pathname = '/';
   try { pathname = new URL(req.url, `http://127.0.0.1:${PORT}`).pathname; } catch (e) { res.writeHead(400); res.end('Bad Request'); return; }
   if (pathname === '/') pathname = '/index.html';
@@ -101,7 +107,7 @@ function serveStatic(req, res) {
   }
   fs.readFile(fp, (err, data) => {
     if (err) { res.writeHead(404); res.end('Not Found'); return; }
-    const ext = path.extname(fp);
+    const ext = path.extname(fp).toLowerCase();
     if (ext === '.html') {
       const html = data.toString('utf-8').replace('</head>', `<meta name="spark-token" content="${SESSION_TOKEN}"></head>`);
       res.writeHead(200, { 'Content-Type': MIME[ext], 'Cache-Control': 'no-store' });
@@ -178,7 +184,15 @@ async function runSilentBatch(logFn) {
 }
 
 async function handleAPI(req, res) {
-  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  let url;
+  try {
+    url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  } catch (e) {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.writeHead(400);
+    res.end(JSON.stringify({ error: 'Bad Request' }));
+    return;
+  }
   const pathname = url.pathname;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
@@ -202,16 +216,22 @@ async function handleAPI(req, res) {
       res.writeHead(200); res.end(JSON.stringify(friends)); return;
     }
     if (pathname === '/api/friends/refresh' && req.method === 'POST') {
-      if (state.busy) { res.writeHead(409); res.end(JSON.stringify({ error: '浏览器正忙' })); return; }
+      if (state.busy || state.running) { res.writeHead(409); res.end(JSON.stringify({ error: '浏览器正忙' })); return; }
+      const taskId = ++activeTaskId;
       state.busy = true; res.writeHead(200); res.end(JSON.stringify({ status: 'refreshing' }));
       (async () => {
         const spark = new SparkCore({ show: true, onLog: (m) => addLog('info', m) });
         state.currentSpark = spark;
-        try { await spark.launch(); await spark.fetchAllFriends(); addLog('success', '好友列表刷新完成'); }
-        catch (e) { addLog('error', `刷新失败: ${e.message}`); await saveFailureScreenshot(spark, 'refresh'); }
-        finally {
-          try { await spark.close(); } catch (e) { addLog('error', `关闭浏览器出错: ${e.message}`); }
-          state.currentSpark = null; state.busy = false;
+        try {
+          await spark.launch();
+          if (activeTaskId !== taskId) return;
+          await spark.fetchAllFriends();
+          if (activeTaskId === taskId) addLog('success', '好友列表刷新完成');
+        } catch (e) {
+          if (activeTaskId === taskId) { addLog('error', `刷新失败: ${e.message}`); await saveFailureScreenshot(spark, 'refresh'); }
+        } finally {
+          try { await spark.close(); } catch (e) { if (activeTaskId === taskId) addLog('error', `关闭浏览器出错: ${e.message}`); }
+          if (activeTaskId === taskId) { state.currentSpark = null; state.busy = false; }
         }
       })();
       return;
@@ -219,7 +239,24 @@ async function handleAPI(req, res) {
     if (pathname === '/api/config' && req.method === 'GET') { res.writeHead(200); res.end(JSON.stringify(readConfig())); return; }
     if (pathname === '/api/config' && req.method === 'POST') {
       const b = await parseBody(req);
-      writeConfig({ message: b.message || '🔥', selectedFriends: b.selectedFriends || [], selectedNames: b.selectedNames || [], blacklist: b.blacklist || [] });
+      const isStrArray = (v) => v === undefined || (Array.isArray(v) && v.every((x) => typeof x === 'string'));
+      if (
+        !b || typeof b !== 'object' || Array.isArray(b) ||
+        (b.message !== undefined && typeof b.message !== 'string') ||
+        !isStrArray(b.selectedFriends) ||
+        !isStrArray(b.selectedNames) ||
+        !isStrArray(b.blacklist)
+      ) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: '配置格式不正确：message 须为字符串，名单字段须为字符串数组' }));
+        return;
+      }
+      writeConfig({
+        message: b.message !== undefined ? (b.message || '🔥') : '🔥',
+        selectedFriends: b.selectedFriends || [],
+        selectedNames: b.selectedNames || [],
+        blacklist: b.blacklist || [],
+      });
       res.writeHead(200); res.end(JSON.stringify({ status: 'ok' })); return;
     }
     if (pathname === '/api/run' && req.method === 'POST') {
@@ -227,6 +264,7 @@ async function handleAPI(req, res) {
       const config = readConfig();
       if (!config.selectedFriends || config.selectedFriends.length === 0) { res.writeHead(400); res.end(JSON.stringify({ error: '未选择好友' })); return; }
       const resolved = resolveSelected(config);
+      const taskId = ++activeTaskId;
       state.running = true; state.stopRequested = false; state.results = null; state.logs = [];
       res.writeHead(200); res.end(JSON.stringify({ status: 'started' }));
       (async () => {
@@ -235,24 +273,34 @@ async function handleAPI(req, res) {
         try {
           addLog('info', `启动续火花任务：发送「${config.message}」给 ${config.selectedFriends.length} 位好友`);
           await spark.launch();
+          if (activeTaskId !== taskId) return;
           if (!(await spark.ensureLoggedIn())) {
+            if (activeTaskId !== taskId) return;
             addLog('error', '未检测到登录状态');
             await saveFailureScreenshot(spark, 'login');
             state.results = { success: [], successKeys: [], failed: [], skipped: [] };
           } else {
             await new Promise((r) => setTimeout(r, 6000));
-            state.results = await spark.sendToFriends(resolved, config.message, config.blacklist || [], { shouldStop: () => state.stopRequested });
-            const okKeys = (state.results.successKeys && state.results.successKeys.length) ? state.results.successKeys : [];
+            if (activeTaskId !== taskId) return;
+            const runResults = await spark.sendToFriends(resolved, config.message, config.blacklist || [], { shouldStop: () => state.stopRequested || activeTaskId !== taskId });
+            if (activeTaskId !== taskId) return;
+            state.results = runResults;
+            const okKeys = (runResults.successKeys && runResults.successKeys.length) ? runResults.successKeys : [];
             if (okKeys.length) writeTodaySent([...new Set([...readTodaySent(), ...okKeys])]);
           }
         } catch (e) {
-          addLog('error', `任务异常: ${e.message}`);
-          await saveFailureScreenshot(spark, 'run');
-          state.results = state.results || { success: [], successKeys: [], failed: [], skipped: [] };
+          if (activeTaskId === taskId) {
+            addLog('error', `任务异常: ${e.message}`);
+            await saveFailureScreenshot(spark, 'run');
+            state.results = state.results || { success: [], successKeys: [], failed: [], skipped: [] };
+          }
         } finally {
-          try { await spark.close(); } catch (e) { addLog('error', `关闭浏览器出错: ${e.message}`); }
-          state.currentSpark = null; state.running = false;
-          addLog('success', `任务结束：成功 ${state.results.success.length}，失败 ${state.results.failed.length}`);
+          try { await spark.close(); } catch (e) { if (activeTaskId === taskId) addLog('error', `关闭浏览器出错: ${e.message}`); }
+          if (activeTaskId === taskId) {
+            state.currentSpark = null; state.running = false;
+            const s = state.results || { success: [], failed: [] };
+            addLog('success', `任务结束：成功 ${s.success.length}，失败 ${s.failed.length}`);
+          }
         }
       })();
       return;
@@ -263,8 +311,10 @@ async function handleAPI(req, res) {
       res.writeHead(200); res.end(JSON.stringify({ status: 'stopping' })); return;
     }
     if (pathname === '/api/reset' && req.method === 'POST') {
-      if (state.currentSpark) { try { await state.currentSpark.close(); } catch (e) { /* 忽略 */ } }
+      activeTaskId++;
+      const oldSpark = state.currentSpark;
       state.currentSpark = null; state.busy = false; state.running = false; state.stopRequested = false;
+      if (oldSpark) { try { await oldSpark.close(); } catch (e) { /* 忽略 */ } }
       addLog('info', '已强制清除运行状态');
       res.writeHead(200); res.end(JSON.stringify({ status: 'ok' })); return;
     }
@@ -305,8 +355,16 @@ async function handleAPI(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  if (req.url.startsWith('/api/')) handleAPI(req, res);
-  else serveStatic(req, res);
+  if (req.url && req.url.startsWith('/api/')) {
+    handleAPI(req, res).catch((e) => {
+      if (!res.headersSent) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: e.message || 'Bad Request' }));
+      }
+    });
+  } else {
+    serveStatic(req, res);
+  }
 });
 
 function openBrowser() {
@@ -319,7 +377,7 @@ function openBrowser() {
 if (require.main === module) {
   if (process.argv.includes('--silent')) {
     fs.mkdirSync(LOG_DIR, { recursive: true });
-    const lp = path.join(LOG_DIR, new Date().toISOString().slice(0, 10) + '.log');
+    const lp = path.join(LOG_DIR, todayStr() + '.log');
     const sl = (m, raw) => {
       const l = raw ? m : `[${new Date().toLocaleString('zh-CN', { hour12: false })}] ${m}`;
       console.log(l);
@@ -344,4 +402,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { server, isLocalAllowed, parseBody, SESSION_TOKEN, runSilentBatch, addLog, state, resolveSelected };
+module.exports = { server, isLocalAllowed, parseBody, SESSION_TOKEN, runSilentBatch, addLog, state, resolveSelected, todayStr };

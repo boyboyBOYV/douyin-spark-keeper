@@ -1,6 +1,6 @@
-@echo off
-where node >nul 2>&1 || set "PATH=C:\Program Files\nodejs;%PATH%"
-d /d "%~dp0"
+@echo off
+where node >nul 2>&1 || set "PATH=C:\Program Files\nodejs;%PATH%"
+cd /d "%~dp0"
 title 抖音续火花控制台
 echo ========================================
 echo   抖音续火花控制台启动中...

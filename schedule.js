@@ -1,5 +1,6 @@
 // Windows 定时任务管理模块
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -20,14 +21,18 @@ function toText(v) {
 // 执行 PowerShell 脚本，返回 { ok, output, error }
 // 旧版这里失败时直接 return null，导致 GUI 只能显示"创建失败"却看不到原因
 function runPS(scriptContent) {
-  const tmpFile = path.join(os.tmpdir(), `spark-schedule-${Date.now()}.ps1`);
+  const tmpFile = path.join(os.tmpdir(), `spark-schedule-${crypto.randomBytes(6).toString('hex')}.ps1`);
   try {
     const bom = Buffer.from([0xEF, 0xBB, 0xBF]);
     // 强制 PowerShell 用 UTF-8 输出，否则中文报错经管道会变乱码
     const header = 'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n';
     const content = Buffer.concat([bom, Buffer.from(header + scriptContent, 'utf-8')]);
     fs.writeFileSync(tmpFile, content);
-    const result = execSync(`powershell -NoProfile -ExecutionPolicy Bypass -File "${tmpFile}"`, { encoding: 'utf-8', timeout: 20000, stdio: ['pipe', 'pipe', 'pipe'] });
+    const result = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmpFile],
+      { encoding: 'utf-8', timeout: 20000, stdio: ['pipe', 'pipe', 'pipe'] }
+    );
     return { ok: true, output: toText(result), error: '' };
   } catch (e) {
     const detail = [toText(e.stderr), toText(e.stdout)].filter(Boolean).join(' | ');
@@ -54,7 +59,7 @@ if ($task.Triggers -and $task.Triggers.Count -gt 0) {
 }
 $info = Get-ScheduledTaskInfo -TaskName '${TASK_NAME}'
 $nextRun = if ($info.NextRunTime) { $info.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }
-Write-Output (@{ exists = $true; enabled = ($task.State -eq 'Ready'); time = $time; nextRun = $nextRun } | ConvertTo-Json -Compress)
+Write-Output (@{ exists = $true; enabled = ($task.State -eq 'Ready' -or $task.State -eq 'Running'); time = $time; nextRun = $nextRun } | ConvertTo-Json -Compress)
 `;
   const r = runPS(script);
   if (!r.ok) return { exists: false, enabled: false, time: null, nextRun: null, error: r.error };

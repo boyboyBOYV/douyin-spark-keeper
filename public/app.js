@@ -44,7 +44,7 @@ function renderFriends(filter = '') {
       <div class="friend-avatar-placeholder" style="${f.avatarFull && /^https?:\/\//i.test(f.avatarFull) ? 'display:none' : ''}">${escapeHtml((f.name || '?').charAt(0))}</div>
       <div class="friend-info">
         <div class="friend-name">${escapeHtml(f.name)}</div>
-        <div class="friend-meta">${f.streak ? `<span class="streak-badge ${f.sentToday ? 'sent' : 'unsent'}">🔥 ${f.streak}天</span>` : `<span class="streak-badge no-streak">无火花</span>`}</div>
+        <div class="friend-meta">${f.streak ? `<span class="streak-badge ${f.sentToday ? 'sent' : 'unsent'}">🔥 ${escapeHtml(String(f.streak))}天</span>` : `<span class="streak-badge no-streak">无火花</span>`}</div>
       </div>
     </div>`).join('');
   friendsList.querySelectorAll('.friend-card').forEach((card) => {
@@ -144,8 +144,15 @@ async function saveConfig() {
   const selectedFriends = picked.map((f) => f.key);
   // 同时保存昵称：好友换头像导致 key 变化时，用它把选中状态和后端匹配都认回来
   const newConfig = { message: messageInput.value || '🔥', selectedFriends, selectedNames: picked.map((f) => f.name), blacklist: config.blacklist || [] };
-  try { const res = await apiFetch(`${API}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(newConfig) }); if (res.ok) { config = newConfig; addLog('success', `设置已保存：发送「${newConfig.message}」，选中 ${selectedFriends.length} 位好友`); } else addLog('error', '保存失败'); }
-  catch (e) { addLog('error', `保存失败: ${e.message}`); }
+  try {
+    const res = await apiFetch(`${API}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(newConfig) });
+    if (res.ok) { config = newConfig; addLog('success', `设置已保存：发送「${newConfig.message}」，选中 ${selectedFriends.length} 位好友`); return true; }
+    addLog('error', `保存失败：${await apiError(res)}`);
+    return false;
+  } catch (e) {
+    addLog('error', `保存失败: ${e.message}`);
+    return false;
+  }
 }
 
 async function runSpark() {
@@ -153,7 +160,8 @@ async function runSpark() {
   if (refreshBusy) { alert('正在刷新好友列表，请等它跑完再运行'); return; }
   const selectedFriends = friends.filter((f) => f.selected);
   if (selectedFriends.length === 0) { alert('请先选择好友'); return; }
-  await saveConfig();
+  const saved = await saveConfig();
+  if (!saved) return;
   isRunning = true; runBtn.style.display = 'none'; stopBtn.style.display = 'block'; setStatus('running', '运行中');
   showOverlay(`正在给 ${selectedFriends.length} 位好友发送消息...`); logBox.innerHTML = ''; lastLogId = 0;
   addLog('info', `开始运行：给 ${selectedFriends.length} 位好友发送「${messageInput.value}」`);
@@ -173,6 +181,7 @@ async function pollStatus() {
     if (!status.running) {
       clearInterval(logPollTimer); isRunning = false; runBtn.style.display = 'block'; stopBtn.style.display = 'none'; hideOverlay(); setStatus('ready', '就绪');
       if (status.results) { addLog('success', `运行完成：成功 ${status.results.success.length}，失败 ${status.results.failed.length}，跳过 ${status.results.skipped.length}`); if (status.results.failed.length > 0) addLog('error', `失败名单: ${status.results.failed.join(', ')}`); }
+      await loadFriends();
     }
   } catch (e) { console.error(e); }
 }
@@ -181,7 +190,14 @@ function addLog(type, msg) { const le = logBox.querySelector('.log-empty'); if (
 function setStatus(type, text) { statusBadge.className = `status-badge ${type}`; statusText.textContent = text; }
 function showOverlay(text) { overlayText.textContent = text; overlay.style.display = 'flex'; }
 function hideOverlay() { overlay.style.display = 'none'; }
-function escapeHtml(str) { const div = document.createElement('div'); div.textContent = str; return div.innerHTML; }
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 async function loadSchedule() { try { const res = await apiFetch(`${API}/api/schedule`); renderSchedule(await res.json()); } catch (e) { console.error(e); } }
 function renderSchedule(data) {
